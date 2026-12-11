@@ -133,24 +133,14 @@ class OfflineSpeakerDiarizationPyannoteImpl
       void *callback_arg) const {
     Timer total_timer(config_.segmentation.debug);
     Timer segmentation_timer(config_.segmentation.debug);
-    std::vector<Matrix2D> segmentations =
+    std::vector<Matrix2DInt32> labels =
         RunSpeakerSegmentationModel(audio, n, opts.window_shift);
-    // segmentations[i] is for chunk_i
-    // Each matrix is of shape (num_frames, num_powerset_classes)
-    if (segmentations.empty()) {
+    // labels[i] is a 0-1 matrix of shape (num_frames, num_speakers) for chunk_i
+    if (labels.empty()) {
       // Timings are intentionally not logged since n can be non-positive.
       return {};
     }
     segmentation_timer.Log("OfflineSpeakerDiarization: segmentation");
-
-    std::vector<Matrix2DInt32> labels;
-    labels.reserve(segmentations.size());
-
-    for (const auto &m : segmentations) {
-      labels.push_back(ToMultiLabel(m));
-    }
-
-    segmentations.clear();
 
     if (labels.size() == 1) {
       if (callback) {
@@ -226,6 +216,7 @@ class OfflineSpeakerDiarizationPyannoteImpl
         opts.min_active_ratio,
         config_.clustering.compute_confidence ? &silhouettes : nullptr);
     clustering_timer.Log("OfflineSpeakerDiarization: clustering");
+    embeddings.resize(0, 0);
 
     if (cluster_labels.empty()) {
       if (config_.segmentation.debug) {
@@ -241,11 +232,10 @@ class OfflineSpeakerDiarizationPyannoteImpl
     auto chunk_speaker_to_cluster = ConvertChunkSpeakerToCluster(
         chunk_speaker_samples_list_pair.first, cluster_labels);
 
-    auto new_labels =
-        ReLabel(labels, max_cluster_index, chunk_speaker_to_cluster);
-
-    Matrix2DInt32 speaker_count =
-        ComputeSpeakerCount(new_labels, n, opts.window_shift);
+    Matrix2DInt32 speaker_count = ComputeSpeakerCount(
+        labels, max_cluster_index, chunk_speaker_to_cluster, n,
+        opts.window_shift);
+    std::vector<Matrix2DInt32>().swap(labels);
 
     Matrix2DInt32 final_labels =
         FinalizeLabels(speaker_count, speakers_per_frame);
@@ -386,9 +376,9 @@ class OfflineSpeakerDiarizationPyannoteImpl
     }
   }
 
-  std::vector<Matrix2D> RunSpeakerSegmentationModel(
+  std::vector<Matrix2DInt32> RunSpeakerSegmentationModel(
       const float *audio, int32_t n, int32_t window_shift) const {
-    std::vector<Matrix2D> ans;
+    std::vector<Matrix2DInt32> ans;
 
     const auto &meta_data = segmentation_model_.GetModelMetaData();
     int32_t window_size = meta_data.window_size;
@@ -414,9 +404,7 @@ class OfflineSpeakerDiarizationPyannoteImpl
 
       std::copy(audio, audio + n, buf.data());
 
-      Matrix2D m = ProcessChunk(buf.data());
-
-      ans.push_back(std::move(m));
+      ans.push_back(ProcessChunk(buf.data()));
 
       return ans;
     }
@@ -429,24 +417,20 @@ class OfflineSpeakerDiarizationPyannoteImpl
     const float *p = audio;
 
     for (int32_t i = 0; i != num_chunks; ++i, p += window_shift) {
-      Matrix2D m = ProcessChunk(p);
-
-      ans.push_back(std::move(m));
+      ans.push_back(ProcessChunk(p));
     }
 
     if (has_last_chunk) {
       std::vector<float> buf(window_size);
       std::copy(p, audio + n, buf.data());
 
-      Matrix2D m = ProcessChunk(buf.data());
-
-      ans.push_back(std::move(m));
+      ans.push_back(ProcessChunk(buf.data()));
     }
 
     return ans;
   }
 
-  Matrix2D ProcessChunk(const float *p) const {
+  Matrix2DInt32 ProcessChunk(const float *p) const {
     const auto &meta_data = segmentation_model_.GetModelMetaData();
     int32_t window_size = meta_data.window_size;
 
@@ -461,13 +445,12 @@ class OfflineSpeakerDiarizationPyannoteImpl
 
     Ort::Value out = segmentation_model_.Forward(std::move(x));
     std::vector<int64_t> out_shape = out.GetTensorTypeAndShapeInfo().GetShape();
-    Matrix2D m(out_shape[1], out_shape[2]);
-    std::copy(out.GetTensorData<float>(), out.GetTensorData<float>() + m.size(),
-              &m(0, 0));
-    return m;
+    Eigen::Map<const Matrix2D> m(out.GetTensorData<float>(), out_shape[1],
+                                 out_shape[2]);
+    return ToMultiLabel(m);
   }
 
-  Matrix2DInt32 ToMultiLabel(const Matrix2D &m) const {
+  Matrix2DInt32 ToMultiLabel(const Eigen::Ref<const Matrix2D> &m) const {
     int32_t num_rows = m.rows();
     Matrix2DInt32 ans(num_rows, powerset_mapping_.cols());
 
@@ -521,28 +504,30 @@ class OfflineSpeakerDiarizationPyannoteImpl
   std::pair<std::vector<Int32Pair>, std::vector<std::vector<Int32Pair>>>
   GetChunkSpeakerSampleIndexes(const std::vector<Matrix2DInt32> &labels,
                                int32_t window_shift) const {
-    auto new_labels = ExcludeOverlap(labels);
-
     std::vector<Int32Pair> chunk_speaker_list;
     std::vector<std::vector<Int32Pair>> samples_index_list;
 
     const auto &meta_data = segmentation_model_.GetModelMetaData();
     int32_t window_size = meta_data.window_size;
-    int32_t receptive_field_shift = meta_data.receptive_field_shift;
     int32_t num_speakers = meta_data.num_speakers;
 
     int32_t chunk_index = 0;
-    for (const auto &label : new_labels) {
-      Matrix2DInt32 tmp = label.transpose();
-      // tmp: (num_speakers, num_frames)
-      int32_t num_frames = tmp.cols();
-
+    for (const auto &label : labels) {
+      // Exclude frames where multiple speakers overlap without duplicating
+      // labels or transposing each chunk.
+      Int32RowVector row_sum = label.rowwise().sum();
+      int32_t num_frames = label.rows();
       int32_t sample_offset = chunk_index * window_shift;
 
       for (int32_t speaker_index = 0; speaker_index != num_speakers;
            ++speaker_index) {
-        auto d = tmp.row(speaker_index);
-        if (d.sum() < 10) {
+        int32_t active_frames = 0;
+        for (int32_t k = 0; k != num_frames; ++k) {
+          if (row_sum[k] < 2 && label(k, speaker_index) != 0) {
+            active_frames += 1;
+          }
+        }
+        if (active_frames < 10) {
           // skip segments less than 10 frames
           continue;
         }
@@ -554,7 +539,7 @@ class OfflineSpeakerDiarizationPyannoteImpl
         int32_t start_index = 0;
 
         for (int32_t k = 0; k != num_frames; ++k) {
-          if (d[k] != 0) {
+          if (row_sum[k] < 2 && label(k, speaker_index) != 0) {
             if (!is_active) {
               is_active = true;
               start_index = k;
@@ -587,33 +572,9 @@ class OfflineSpeakerDiarizationPyannoteImpl
         samples_index_list.push_back(std::move(this_speaker_samples));
       }  // for (int32_t speaker_index = 0;
       chunk_index += 1;
-    }  // for (const auto &label : new_labels)
+    }  // for (const auto &label : labels)
 
-    return {chunk_speaker_list, samples_index_list};
-  }
-
-  // If there are multiple speakers at a frame, then this frame is excluded.
-  std::vector<Matrix2DInt32> ExcludeOverlap(
-      const std::vector<Matrix2DInt32> &labels) const {
-    int32_t num_chunks = labels.size();
-    std::vector<Matrix2DInt32> ans;
-    ans.reserve(num_chunks);
-
-    for (const auto &label : labels) {
-      Matrix2DInt32 new_label(label.rows(), label.cols());
-      new_label.setZero();
-      Int32RowVector v = label.rowwise().sum();
-
-      for (int32_t i = 0; i != v.cols(); ++i) {
-        if (v[i] < 2) {
-          new_label.row(i) = label.row(i);
-        }
-      }
-
-      ans.push_back(std::move(new_label));
-    }
-
-    return ans;
+    return {std::move(chunk_speaker_list), std::move(samples_index_list)};
   }
 
   /**
@@ -795,75 +756,62 @@ class OfflineSpeakerDiarizationPyannoteImpl
     return ans;
   }
 
-  std::vector<Matrix2DInt32> ReLabel(
+  Matrix2DInt32 ComputeSpeakerCount(
       const std::vector<Matrix2DInt32> &labels, int32_t max_cluster_index,
-      std::unordered_map<Int32Pair, int32_t, PairHash> chunk_speaker_to_cluster)
-      const {
-    std::vector<Matrix2DInt32> new_labels;
-    new_labels.reserve(labels.size());
-
-    int32_t chunk_index = 0;
-    for (const auto &label : labels) {
-      Matrix2DInt32 new_label(label.rows(), max_cluster_index + 1);
-      new_label.setZero();
-
-      Matrix2DInt32 t = label.transpose();
-      // t: (num_speakers, num_frames)
-
-      for (int32_t speaker_index = 0; speaker_index != t.rows();
-           ++speaker_index) {
-        if (chunk_speaker_to_cluster.count({chunk_index, speaker_index}) == 0) {
-          continue;
-        }
-
-        int32_t new_speaker_index =
-            chunk_speaker_to_cluster.at({chunk_index, speaker_index});
-
-        if (new_speaker_index < 0 || new_speaker_index >= new_label.cols()) {
-          SHERPA_ONNX_LOGE(
-              "ReLabel: new_speaker_index %d out of range [0, %d), skipping",
-              new_speaker_index, static_cast<int32_t>(new_label.cols()));
-          continue;
-        }
-
-        for (int32_t k = 0; k != t.cols(); ++k) {
-          if (t(speaker_index, k) == 1) {
-            new_label(k, new_speaker_index) = 1;
-          }
-        }
-      }
-
-      new_labels.push_back(std::move(new_label));
-
-      chunk_index += 1;
-    }
-
-    return new_labels;
-  }
-
-  Matrix2DInt32 ComputeSpeakerCount(const std::vector<Matrix2DInt32> &labels,
-                                    int32_t num_samples,
-                                    int32_t window_shift) const {
+      const std::unordered_map<Int32Pair, int32_t, PairHash>
+          &chunk_speaker_to_cluster,
+      int32_t num_samples, int32_t window_shift) const {
     const auto &meta_data = segmentation_model_.GetModelMetaData();
     int32_t window_size = meta_data.window_size;
     int32_t receptive_field_shift = meta_data.receptive_field_shift;
 
     int32_t num_chunks = labels.size();
+    int32_t num_clusters = max_cluster_index + 1;
 
     int32_t num_frames = (window_size + (num_chunks - 1) * window_shift) /
                              receptive_field_shift +
                          1;
 
-    Matrix2DInt32 count(num_frames, labels[0].cols());
+    Matrix2DInt32 count(num_frames, num_clusters);
     count.setZero();
 
-    for (int32_t i = 0; i != num_chunks; ++i) {
+    // Reuse a single chunk-sized buffer instead of materializing relabeled
+    // matrices for every chunk at once.
+    Matrix2DInt32 chunk_label;
+    for (int32_t chunk_index = 0; chunk_index != num_chunks; ++chunk_index) {
+      const auto &label = labels[chunk_index];
+      chunk_label.resize(label.rows(), num_clusters);
+      chunk_label.setZero();
+
+      for (int32_t speaker_index = 0; speaker_index != label.cols();
+           ++speaker_index) {
+        auto it = chunk_speaker_to_cluster.find({chunk_index, speaker_index});
+        if (it == chunk_speaker_to_cluster.end()) {
+          continue;
+        }
+
+        int32_t new_speaker_index = it->second;
+        if (new_speaker_index < 0 || new_speaker_index >= num_clusters) {
+          SHERPA_ONNX_LOGE(
+              "ComputeSpeakerCount: new_speaker_index %d out of range "
+              "[0, %d), skipping",
+              new_speaker_index, num_clusters);
+          continue;
+        }
+
+        for (int32_t k = 0; k != label.rows(); ++k) {
+          if (label(k, speaker_index) == 1) {
+            chunk_label(k, new_speaker_index) = 1;
+          }
+        }
+      }
+
       int32_t start = static_cast<int32_t>(std::lround(
-          static_cast<float>(i) * window_shift / receptive_field_shift));
+          static_cast<float>(chunk_index) * window_shift /
+          receptive_field_shift));
 
-      auto seq = Eigen::seqN(start, labels[i].rows());
-
-      count(seq, Eigen::placeholders::all).array() += labels[i].array();
+      auto seq = Eigen::seqN(start, label.rows());
+      count(seq, Eigen::placeholders::all).array() += chunk_label.array();
     }
 
     bool has_last_chunk = ((num_samples - window_size) % window_shift) > 0;
@@ -1046,20 +994,26 @@ class OfflineSpeakerDiarizationPyannoteImpl
 
   void MergeSegments(std::vector<OfflineSpeakerDiarizationSegment> *segments,
                      float min_duration_off) const {
-    bool changed = true;
-    while (changed) {
-      changed = false;
-      for (int32_t i = 0; i < static_cast<int32_t>(segments->size()) - 1; ++i) {
-        auto s = (*segments)[i].Merge((*segments)[i + 1], min_duration_off);
-        if (s) {
-          (*segments)[i] = s.value();
-          segments->erase(segments->begin() + i + 1);
+    if (segments->size() < 2) {
+      return;
+    }
 
-          changed = true;
-          break;
+    size_t write = 0;
+    for (size_t read = 1; read != segments->size(); ++read) {
+      auto merged =
+          (*segments)[write].Merge((*segments)[read], min_duration_off);
+      if (merged) {
+        (*segments)[write] = std::move(*merged);
+      } else {
+        ++write;
+        if (write != read) {
+          (*segments)[write] = std::move((*segments)[read]);
         }
       }
     }
+
+    segments->erase(segments->begin() + static_cast<std::ptrdiff_t>(write + 1),
+                    segments->end());
   }
 
  private:
